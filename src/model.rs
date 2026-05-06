@@ -76,6 +76,12 @@ pub struct WebhookConfig {
     #[serde(default)]
     pub template: Option<String>, // Optional override
     pub enabled: bool,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+}
+
+fn default_priority() -> u8 {
+    1
 }
 
 fn generate_uuid() -> String {

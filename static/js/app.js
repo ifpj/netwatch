@@ -430,6 +430,7 @@ function addWebhookRow(webhook) {
   const url = webhook ? webhook.url || "" : defUrl;
   const tmpl = webhook ? webhook.template || "" : defTmpl;
   const enabled = webhook?.enabled !== undefined ? webhook.enabled : true;
+  const priority = webhook?.priority || 1;
 
   row.innerHTML = `
         <input type="hidden" class="w-id" value="${id}">
@@ -441,6 +442,7 @@ function addWebhookRow(webhook) {
                 <textarea class="w-template" placeholder='Optional Template JSON...' style="height: 40px; font-family:monospace; font-size:0.8rem; width: 100%; box-sizing: border-box; resize: none; white-space: nowrap; overflow: hidden;">${tmpl}</textarea>
             </div>
         </td>
+        <td style="vertical-align:top;"><input type="number" class="w-priority" value="${priority}" min="1" max="99" style="width: 60px; text-align: center;"></td>
         <td style="vertical-align:top;"><button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove()">Delete</button></td>
     `;
   tbody.appendChild(row);
@@ -480,6 +482,7 @@ async function saveConfig() {
       url: row.querySelector(".w-url").value,
       template: tmplVal ? tmplVal : null,
       enabled: row.querySelector(".w-enabled").checked,
+      priority: parseInt(row.querySelector(".w-priority").value) || 1,
     });
   });
 
