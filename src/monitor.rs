@@ -121,6 +121,38 @@ impl Probe for HttpProbe {
     }
 }
 
+struct HeadProbe;
+#[async_trait::async_trait]
+impl Probe for HeadProbe {
+    async fn probe(&self, target: &Target) -> (bool, Option<f32>, Option<String>) {
+        let protocol = match target.protocol {
+            Protocol::HttpsHead => "https",
+            _ => "http",
+        };
+
+        let host = if target.host.contains("://") {
+            target.host.clone()
+        } else {
+            let port_str = target.port.map(|p| format!(":{}", p)).unwrap_or_default();
+            format!("{}://{}{}", protocol, target.host, port_str)
+        };
+
+        let start = Instant::now();
+        match HTTP_CLIENT.head(&host).send().await {
+            Ok(res) => {
+                let duration = start.elapsed().as_micros() as f32 / 1000.0;
+                let status = res.status();
+                if status.is_success() {
+                    (true, Some(duration), Some(format!("Status: {}", status)))
+                } else {
+                    (false, None, Some(format!("HTTP Error: {}", status)))
+                }
+            }
+            Err(e) => (false, None, Some(e.to_string())),
+        }
+    }
+}
+
 struct DnsProbe;
 #[async_trait::async_trait]
 impl Probe for DnsProbe {
@@ -297,6 +329,7 @@ async fn probe_target(
         Protocol::Icmp => Box::new(IcmpProbe),
         Protocol::Dns => Box::new(DnsProbe),
         Protocol::Http | Protocol::Https => Box::new(HttpProbe),
+        Protocol::HttpHead | Protocol::HttpsHead => Box::new(HeadProbe),
     };
 
     let (success, latency, message) = probe_impl.probe(&target).await;

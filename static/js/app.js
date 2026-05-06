@@ -9,6 +9,8 @@ const DEFAULT_PORTS = {
   DNS: 53,
   HTTP: 80,
   HTTPS: 443,
+  HTTPHEAD: 80,
+  HTTPSHEAD: 443,
 };
 
 // Init config first to get retention days
@@ -173,7 +175,12 @@ function renderDashboard(data) {
     let targetStr = "";
     if (protocol === "ICMP") {
       targetStr = item.target.host;
-    } else if (protocol === "HTTP" || protocol === "HTTPS") {
+    } else if (
+      protocol === "HTTP" ||
+      protocol === "HTTPS" ||
+      protocol === "HTTPHEAD" ||
+      protocol === "HTTPSHEAD"
+    ) {
       // For Web, showing the host is usually enough, or host:port if non-standard
       targetStr = item.target.host;
       if (item.target.port) {
@@ -354,7 +361,15 @@ function addConfigRow(target) {
   const row = document.createElement("tr");
   row.className = "target-row";
 
-  const protoOptions = ["TCP", "ICMP", "DNS", "HTTP", "HTTPS"]
+  const protoOptions = [
+    "TCP",
+    "ICMP",
+    "DNS",
+    "HTTP",
+    "HTTPS",
+    "HTTPHEAD",
+    "HTTPSHEAD",
+  ]
     .map(
       (p) =>
         `<option value="${p}" ${target.protocol === p ? "selected" : ""}>${p}</option>`,

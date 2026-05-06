@@ -11,6 +11,8 @@ pub enum Protocol {
     Dns,
     Http,
     Https,
+    HttpHead,
+    HttpsHead,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
