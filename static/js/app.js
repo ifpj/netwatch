@@ -443,9 +443,72 @@ function addWebhookRow(webhook) {
             </div>
         </td>
         <td style="vertical-align:top;"><input type="number" class="w-priority" value="${priority}" min="1" max="99" style="width: 60px; text-align: center;"></td>
-        <td style="vertical-align:top;"><button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove()">Delete</button></td>
+        <td style="vertical-align:top; white-space:nowrap;">
+            <button class="btn btn-secondary btn-sm" onclick="testWebhook(this.closest('tr'))">Test</button>
+            <button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove()">Del</button>
+        </td>
     `;
   tbody.appendChild(row);
+}
+
+async function testWebhook(row) {
+  const url = row.querySelector(".w-url").value.trim();
+  const tmplVal = row.querySelector(".w-template").value.trim();
+  const btn = row.querySelector(".btn-secondary");
+
+  if (!url) {
+    alert("Please enter a webhook URL");
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "Testing...";
+
+  const payload = tmplVal
+    ? tmplVal
+        .replace(/\{\{TARGET\}\}/g, "Test Target")
+        .replace(/\{\{HOST\}\}/g, "127.0.0.1")
+        .replace(/\{\{STATUS\}\}/g, "🟢 UP")
+        .replace(/\{\{TIME\}\}/g, new Date().toLocaleString())
+        .replace(/\{\{MESSAGE\}\}/g, "This is a test message")
+    : JSON.stringify({
+        target: "Test Target",
+        host: "127.0.0.1",
+        status: "🟢 UP",
+        timestamp: new Date().toLocaleString(),
+        message: "This is a test message",
+      });
+
+  let parsed;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    parsed = { text: payload };
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed),
+    });
+    if (res.ok) {
+      btn.textContent = "✓ OK";
+      btn.style.color = "#22c55e";
+    } else {
+      btn.textContent = `✗ ${res.status}`;
+      btn.style.color = "#ef4444";
+    }
+  } catch (e) {
+    btn.textContent = "✗ Error";
+    btn.style.color = "#ef4444";
+  }
+
+  setTimeout(() => {
+    btn.textContent = "Test";
+    btn.style.color = "";
+    btn.disabled = false;
+  }, 3000);
 }
 
 async function saveConfig() {
