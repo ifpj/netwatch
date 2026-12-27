@@ -1,19 +1,17 @@
-use crate::model::{AppConfig, MonitorStatus};
+use crate::model::AppConfig;
+use crate::monitor::Command;
 use axum::{
-    extract::State,
-    http::{header, StatusCode, Uri},
+    extract::{Query, State},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::sse::{Event, Sse},
     response::IntoResponse,
     routing::get,
     Json, Router,
 };
-use dashmap::DashMap;
-use futures::stream::Stream;
-use futures::StreamExt;
+use futures::{stream, Stream, StreamExt};
 use rust_embed::RustEmbed;
 use std::convert::Infallible;
-use std::sync::Arc;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 #[derive(RustEmbed)]
 #[folder = "static"]
@@ -21,11 +19,8 @@ struct Assets;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub status_map: Arc<DashMap<String, MonitorStatus>>,
-    pub config_tx: watch::Sender<AppConfig>,   // 用于更新配置
-    pub config_rx: watch::Receiver<AppConfig>, // 用于获取当前配置
-    pub broadcast_tx: broadcast::Sender<String>, // SSE Broadcast
-    pub shutdown_tx: broadcast::Sender<()>,    // Shutdown signal
+    pub commands: mpsc::Sender<Command>,
+    pub stop: watch::Receiver<bool>,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -60,77 +55,88 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Range {
+    seconds: Option<u64>,
+}
+
 async fn sse_handler(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
+    Query(range): Query<Range>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    // Initial state
-    let mut status_list: Vec<MonitorStatus> =
-        state.status_map.iter().map(|v| v.value().clone()).collect();
-    let config = state.config_rx.borrow();
-    let order_map: std::collections::HashMap<String, usize> = config
-        .targets
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.id.clone(), i))
-        .collect();
-
-    status_list.sort_by(|a, b| {
-        let idx_a = order_map.get(&a.target.id).unwrap_or(&usize::MAX);
-        let idx_b = order_map.get(&b.target.id).unwrap_or(&usize::MAX);
-        idx_a.cmp(idx_b)
+    let stream = stream::unfold(
+        (state.commands, None::<broadcast::Receiver<Option<String>>>),
+        move |(tx, mut rx)| async move {
+            if let Some(receiver) = &mut rx {
+                match receiver.recv().await {
+                    Ok(Some(json)) => {
+                        return Some((Ok(Event::default().event("update").data(json)), (tx, rx)))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                    Ok(None) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+            let (reply, result) = oneshot::channel();
+            tx.send(Command::Subscribe {
+                seconds: range.seconds,
+                reply,
+            })
+            .await
+            .ok()?;
+            let (snapshot, receiver) = result.await.ok()?;
+            let event = Event::default().event("init").json_data(snapshot).ok()?;
+            Some((Ok(event), (tx, Some(receiver))))
+        },
+    )
+    .take_until(async move {
+        let _ = state.stop.wait_for(|stopped| *stopped).await;
     });
-
-    let initial_json = serde_json::to_string(&status_list).unwrap_or_default();
-    let initial_event = Ok(Event::default().event("init").data(initial_json));
-
-    let rx = state.broadcast_tx.subscribe();
-    let broadcast_stream = tokio_stream::wrappers::BroadcastStream::new(rx).map(|msg| match msg {
-        Ok(json) => Ok(Event::default().event("update").data(json)),
-        Err(_) => Ok(Event::default().event("error").data("stream lagged")),
-    });
-
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
-    let stream = futures::stream::once(async { initial_event })
-        .chain(broadcast_stream)
-        .take_until(async move {
-            let _ = shutdown_rx.recv().await;
-        });
-
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-async fn get_config(State(state): State<AppState>) -> Json<AppConfig> {
-    Json(state.config_rx.borrow().clone())
+async fn get_config(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+    let (reply, result) = oneshot::channel();
+    state
+        .commands
+        .send(Command::Get(reply))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (revision, config) = result.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        [
+            (header::ETAG, revision),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        Json(config),
+    ))
 }
 
 async fn update_config(
     State(state): State<AppState>,
-    Json(mut new_config): Json<AppConfig>,
-) -> Json<serde_json::Value> {
-    // 0. Preserve last_known_state from memory
-    // Because frontend might send null or outdated states (since it only fetches config once).
-    // We should trust our in-memory status map (which has the latest probe results).
-    for target in &mut new_config.targets {
-        // First priority: Real-time status from Monitor Engine
-        if let Some(entry) = state.status_map.get(&target.id) {
-            target.last_known_state = Some(entry.value().current_state);
-        }
-        // Second priority: If not in map (e.g. not initialized yet), check previous config
-        else if target.last_known_state.is_none() {
-            let current_config = state.config_rx.borrow();
-            if let Some(old_target) = current_config.targets.iter().find(|t| t.id == target.id) {
-                target.last_known_state = old_target.last_known_state;
-            }
-        }
-    }
-
-    // 1. 保存到文件
-    if let Err(e) = crate::config::save_config(&new_config) {
-        return Json(serde_json::json!({ "success": false, "error": e.to_string() }));
-    }
-
-    // 2. 广播更新 (这会触发 Monitor Loop 重载)
-    let _ = state.config_tx.send(new_config);
-
-    Json(serde_json::json!({ "success": true }))
+    headers: HeaderMap,
+    Json(config): Json<AppConfig>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let (reply, result) = oneshot::channel();
+    let expected = headers
+        .get(header::IF_MATCH)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned);
+    state
+        .commands
+        .send(Command::Save {
+            config,
+            expected,
+            reply,
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(
+        match result.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)? {
+            Ok(()) => (StatusCode::OK, Json(serde_json::json!({"success":true}))),
+            Err(e) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"success":false, "error":e.to_string()})),
+            ),
+        },
+    )
 }

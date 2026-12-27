@@ -1,589 +1,406 @@
-let currentConfig = null;
-let isSettingsOpen = false;
-let retentionDays = 3; // Default
-let monitorData = [];
-let eventSource = null;
-
-const DEFAULT_PORTS = {
-  TCP: 22,
-  DNS: 53,
-  HTTP: 80,
-  HTTPS: 443,
-  HTTPHEAD: 80,
-  HTTPSHEAD: 443,
+const $ = (selector) => document.querySelector(selector);
+const icons = {
+  activity: "M2 12h5l3-8 4 16 3-8h5",
+  log: "M6 5h15M6 12h15M6 19h15M2 5h.1M2 12h.1M2 19h.1",
+  settings:
+    "M9 3l.6-1h4.8L15 4l2 .9 2-.4 2.5 4-1.5 1.8v3.4l1.5 1.8-2.5 4-2-.4-2 .9-.6 2H9.6L9 20l-2-.9-2 .4-2.5-4L4 14v-4L2.5 8.5l2.5-4 2 .4L9 4z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
+  search: "M17 17l5 5M19 10.5a8.5 8.5 0 1 1-17 0 8.5 8.5 0 1 1 17 0",
+  plus: "M5 12h14M12 5v14",
+  close: "M5 5l14 14M5 19 19 5",
+  trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+  arrow: "M3 12h17m-6-6 6 6-6 6",
+  chevron: "m6 9 6 6 6-6",
+  edit: "M17 3a2.8 2.8 0 0 1 4 4L8 20l-6 2 2-6zM14 6l4 4",
+  web: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2c6 5 6 15 0 20-6-5-6-15 0-20",
+  tcp: "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1",
+  dns: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM12 8v4m-7 4v-4h14v4",
+  icmp: "M5.3 5a10 10 0 0 0 0 14M18.7 5a10 10 0 0 1 0 14M8.2 8a5.5 5.5 0 0 0 0 8M15.8 8a5.5 5.5 0 0 1 0 8M13 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
+  recovered: "m5 16 7-8 7 8",
+  failed: "m5 8 7 8 7-8",
 };
-
-// Init config first to get retention days
-async function init() {
-  await loadConfig(false); // Load config silently
-  retentionDays = currentConfig?.data_retention_days || 3;
-  // Update dropdown "Retention Policy" label
-  const retentionOpt = document.querySelector('option[value="retention"]');
-  if (retentionOpt)
-    retentionOpt.text = `Retention Policy (${retentionDays} Days)`;
-
-  startDashboardUpdates();
+function icon(name) {
+  return (
+    '<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="' +
+    icons[name] +
+    '"/></svg>'
+  );
+}
+function paintIcons(root) {
+  root
+    .querySelectorAll("[data-icon]")
+    .forEach((node) => (node.outerHTML = icon(node.dataset.icon)));
+}
+paintIcons(document);
+const targets = new Map();
+const dirty = new Set();
+let stream,
+  seconds = "3600",
+  days = 3,
+  serverTime = 0,
+  seenAt = 0,
+  frame = 0;
+let chart,
+  eventLog = false;
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+const pad = (value) => String(value).padStart(2, "0");
+function dateTime(time, withDate = true) {
+  const d = new Date(time);
+  return (
+    (withDate ? pad(d.getMonth() + 1) + "/" + pad(d.getDate()) + " " : "") +
+    clock.format(d)
+  );
+}
+const rate = (ok, total) =>
+  total ? ((100 * ok) / total).toFixed(2) + "%" : "—";
+const ms = (value) =>
+  Number.isFinite(value) ? value.toFixed(value < 1 ? 2 : 1) : "—";
+let windowMs = 3600000;
+const now = () => serverTime + performance.now() - seenAt;
+function setTime(time) {
+  serverTime = time;
+  seenAt = performance.now();
+  $("#sync").textContent = dateTime(time, false);
 }
 
-function toggleSettings() {
-  isSettingsOpen = !isSettingsOpen;
-  const dash = document.getElementById("view-dashboard");
-  const settings = document.getElementById("view-settings");
-  const btn = document.getElementById("btn-settings");
-  const timeSelect = document.getElementById("time-range");
-
-  if (isSettingsOpen) {
-    dash.classList.add("hidden");
-    settings.classList.remove("hidden");
-    btn.classList.add("active");
-    timeSelect.disabled = true;
-    stopDashboardUpdates();
-    loadConfig(true);
-  } else {
-    settings.classList.add("hidden");
-    dash.classList.remove("hidden");
-    btn.classList.remove("active");
-    timeSelect.disabled = false;
-    startDashboardUpdates();
-  }
+function connection(label, live) {
+  $("#connection").textContent = label;
+  $(".server .dot").classList.toggle("up", live);
 }
-
-function updateTimeRange() {
-  renderDashboard(monitorData); // Refresh view with current data
-}
-
-// --- Dashboard Logic ---
-
-function renderDashboard(data) {
-  const list = document.getElementById("monitor-list");
-  list.innerHTML = "";
-
-  // Determine time range limit (in count of records, approx)
-  const rangeVal = document.getElementById("time-range").value;
-  let maxRecords = 60; // Default view width
-
-  // 1 record = 10 seconds.
-  // If "retention", we use all available records.
-  // If number, it's number of 10s intervals.
-
-  // However, we can't display 20000 bars. We must aggregate.
-  // Let's assume we want to display ~60-80 bars on screen.
-  const displayBars = 60;
-
-  let totalSeconds = 0;
-  if (rangeVal === "retention") {
-    totalSeconds = retentionDays * 24 * 3600;
-  } else {
-    totalSeconds = parseInt(rangeVal) * 10;
-  }
-
-  // Each bar represents 'secondsPerBar'
-  const secondsPerBar = Math.max(10, Math.ceil(totalSeconds / displayBars));
-
-  data.forEach((item) => {
-    const card = document.createElement("div");
-    card.className = "monitor-card";
-
-    const isUp = item.current_state;
-    const statusClass = isUp ? "up" : "down";
-    const statusText = isUp ? "Online" : "Offline";
-    const statusColor = isUp ? "text-success" : "text-danger";
-
-    // --- Aggregation Logic ---
-    // item.records[0] is newest.
-    // We want to slice the records based on totalSeconds.
-    const recordsNeeded = Math.ceil(totalSeconds / 10);
-    const records = item.records.slice(0, recordsNeeded).reverse(); // Oldest first
-
-    // Group records into bars
-    const barsData = [];
-    // If records are fewer than displayBars, we might just show them directly if interval matches,
-    // but for consistency let's use time-based grouping.
-    // Actually, simplest way: divide time range into 'displayBars' slots.
-    // Start time = Now - totalSeconds. End time = Now.
-
-    const now = Date.now();
-    const startTime = now - totalSeconds * 1000;
-    const stepMs = (totalSeconds * 1000) / displayBars;
-
-    let currentRecordIdx = 0;
-
-    for (let i = 0; i < displayBars; i++) {
-      const bucketStart = startTime + i * stepMs;
-      const bucketEnd = bucketStart + stepMs;
-
-      // Find records in this bucket
-      let bucketRecords = [];
-      // records are sorted oldest first.
-      while (currentRecordIdx < records.length) {
-        const rTime = new Date(records[currentRecordIdx].timestamp).getTime();
-        if (rTime < bucketStart) {
-          currentRecordIdx++; // Skip too old (shouldn't happen if sliced correctly)
-          continue;
-        }
-        if (rTime >= bucketEnd) {
-          break; // Belongs to next bucket
-        }
-        bucketRecords.push(records[currentRecordIdx]);
-        currentRecordIdx++;
-      }
-
-      if (bucketRecords.length === 0) {
-        // If no record, checks if it's in future or just missing data
-        if (bucketEnd > now) {
-          // Future - skip or empty?
-          // barsData.push({ type: 'empty' });
-        } else {
-          // Missing data (or maybe service was down/stopped)
-          barsData.push({ type: "empty" });
-        }
-      } else {
-        // Aggregate
-        const successCount = bucketRecords.filter((r) => r.success).length;
-        const failCount = bucketRecords.length - successCount;
-        const avgLatency =
-          bucketRecords.reduce((acc, r) => acc + (r.latency_ms || 0), 0) /
-          bucketRecords.length;
-
-        let type = "ok";
-        if (failCount === bucketRecords.length) type = "fail";
-        else if (failCount > 0) type = "warning";
-
-        barsData.push({
-          type: type,
-          time: new Date(bucketStart).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          latency:
-            avgLatency < 1 && avgLatency > 0
-              ? avgLatency.toFixed(2)
-              : Math.round(avgLatency),
-          count: bucketRecords.length,
-          fails: failCount,
-        });
-      }
+function connect() {
+  stream?.close();
+  hideTip();
+  connection("连接中", false);
+  const source = new EventSource(
+    "/api/events" + (seconds === "all" ? "" : "?seconds=" + seconds),
+  );
+  stream = source;
+  source.addEventListener("init", (e) => {
+    if (source !== stream) return;
+    const data = JSON.parse(e.data);
+    setTime(data.now);
+    days = data.data_retention_days;
+    windowMs = 1000 * (seconds === "all" ? days * 86400 : Number(seconds));
+    $('[data-seconds="all"]').textContent = days + " 天";
+    $('[data-seconds="86400"]').hidden = days === 1 && seconds !== "86400";
+    targets.clear();
+    dirty.clear();
+    $("#targets").replaceChildren();
+    for (const item of data.targets) {
+      targets.set(item.target.id, item);
+      item.row = createRow(item);
+      $("#targets").append(item.row);
+      dirty.add(item);
     }
-
-    // Uptime calc (based on full visible range)
-    const totalRecs = records.length;
-    const totalSuccess = records.filter((r) => r.success).length;
-    const uptime =
-      totalRecs > 0 ? ((totalSuccess / totalRecs) * 100).toFixed(1) : "0.0";
-
-    const protocol = item.target.protocol;
-    let targetStr = "";
-    if (protocol === "ICMP") {
-      targetStr = item.target.host;
-    } else if (
-      protocol === "HTTP" ||
-      protocol === "HTTPS" ||
-      protocol === "HTTPHEAD" ||
-      protocol === "HTTPSHEAD"
-    ) {
-      // For Web, showing the host is usually enough, or host:port if non-standard
-      targetStr = item.target.host;
-      if (item.target.port) {
-        targetStr += `:${item.target.port}`;
-      }
-    } else {
-      targetStr = `${item.target.host}:${item.target.port || "?"}`;
-    }
-
-    const barsHtml = barsData
-      .map((b) => {
-        if (b.type === "empty") return `<div class="bar-segment empty"></div>`;
-
-        const title = `${b.time}\nAvg Latency: ${b.latency}ms\nSuccess: ${b.count - b.fails}/${b.count}`;
-        return `<div class="bar-segment ${b.type}" data-title="${title}"></div>`;
-      })
-      .join("");
-
-    card.innerHTML = `
-            <div class="m-header">
-                <div class="m-info">
-                    <span class="m-name">${item.target.name}</span>
-                    <span class="m-target">${targetStr}</span>
-                    <span class="m-meta">| ${protocol} | Uptime: ${uptime}% (${rangeVal === "retention" ? retentionDays + "d" : Math.round(totalSeconds / 3600) + "h"})</span>
-                </div>
-                <div class="m-status ${statusColor}">
-                    <span class="status-dot ${statusClass}"></span> ${statusText}
-                </div>
-            </div>
-            <div class="status-bar">
-                ${barsHtml}
-            </div>
-        `;
-    list.appendChild(card);
+    connection("实时同步", true);
+    schedule();
   });
-
-  renderGlobalEventLog(data);
-}
-
-function renderGlobalEventLog(data) {
-  const allEvents = [];
-
-  data.forEach((item) => {
-    if (item.records.length > 1) {
-      for (let i = 0; i < item.records.length - 1; i++) {
-        const curr = item.records[i];
-        const prev = item.records[i + 1];
-        if (curr.success !== prev.success) {
-          allEvents.push({
-            target: item.target.name,
-            type: curr.success ? "UP" : "DOWN",
-            time: new Date(curr.timestamp), // Keep as Date object for sorting
-            msg: curr.message || (curr.success ? "Recovered" : "Unknown Error"),
-          });
-        }
-      }
-    }
+  source.addEventListener("update", (e) => {
+    if (source !== stream) return;
+    const update = JSON.parse(e.data);
+    const item = targets.get(update.id);
+    if (!item) return connect();
+    setTime(Math.max(serverTime, Date.parse(update.record.timestamp)));
+    applyUpdate(item, update, serverTime - windowMs);
+    dirty.add(item);
+    schedule();
   });
-
-  // Sort by time descending
-  allEvents.sort((a, b) => b.time - a.time);
-
-  // Limit to 20
-  const recentEvents = allEvents.slice(0, 20);
-
-  const tbody = document.getElementById("global-event-body");
-  tbody.innerHTML = "";
-
-  if (recentEvents.length === 0) {
-    tbody.innerHTML =
-      '<tr><td colspan="4" style="text-align:center; color:var(--text-muted); padding:20px;">No status changes recorded in current history.</td></tr>';
-    return;
-  }
-
-  recentEvents.forEach((e) => {
-    const row = document.createElement("tr");
-    row.innerHTML = `
-            <td class="event-time">${e.time.toLocaleString()}</td>
-            <td><span class="event-badge ${e.type.toLowerCase()}">${e.type}</span></td>
-            <td class="event-target">${e.target}</td>
-            <td class="event-msg">${e.msg}</td>
-        `;
-    tbody.appendChild(row);
-  });
-}
-
-function startDashboardUpdates() {
-  if (eventSource) {
-    eventSource.close();
-  }
-
-  eventSource = new EventSource("/api/events");
-
-  eventSource.addEventListener("init", (e) => {
-    try {
-      monitorData = JSON.parse(e.data);
-      renderDashboard(monitorData);
-      document.getElementById("last-updated").innerText = "Connected via SSE";
-    } catch (err) {
-      console.error("Failed to parse init data", err);
-    }
-  });
-
-  eventSource.addEventListener("update", (e) => {
-    try {
-      const updatedStatus = JSON.parse(e.data);
-      const index = monitorData.findIndex(
-        (item) => item.target.id === updatedStatus.target.id,
-      );
-      if (index !== -1) {
-        monitorData[index] = updatedStatus;
-      } else {
-        // New target? or reordered? Just push it for now or reload
-        monitorData.push(updatedStatus);
-      }
-      // Re-render
-      renderDashboard(monitorData);
-      // document.getElementById('last-updated').innerText = 'Last updated: ' + new Date().toLocaleTimeString();
-    } catch (err) {
-      console.error("Failed to parse update data", err);
-    }
-  });
-
-  eventSource.onerror = (err) => {
-    console.error("SSE Error", err);
-    document.getElementById("last-updated").innerText =
-      "Connection lost, reconnecting...";
-    // EventSource automatically reconnects, but we might want to handle visual state
+  source.onerror = () => {
+    if (source === stream) connection("正在重连", false);
   };
 }
-
-function stopDashboardUpdates() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
+function schedule() {
+  if (!frame) frame = requestAnimationFrame(render);
+}
+function render() {
+  frame = 0;
+  const end = now(),
+    start = end - windowMs;
+  for (const item of dirty) {
+    item.stats = summarize(item.records, start, end);
+    renderRow(item);
   }
+  dirty.clear();
+  filterTargets();
+  const stats = combine(targets.values(), end - start);
+  $("#online").textContent = stats.counts.true;
+  $("#offline").textContent = stats.counts.false;
+  $("#pending").textContent = stats.counts.null;
+  $("#uptime").textContent = rate(stats.ok, stats.total);
+  const ticks = 88;
+  const ratio = stats.total ? stats.ok / stats.total : 0;
+  const active =
+    stats.ok === stats.total
+      ? ticks
+      : Math.min(ticks - 1, Math.round(ticks * ratio));
+  $("#gauge").innerHTML = Array.from(
+    { length: ticks },
+    (_, i) =>
+      `<path transform="rotate(${(360 * i) / ticks} 80 80)" d="M80 3v14" stroke="${!stats.total ? "var(--blank)" : i < active ? "var(--green)" : "var(--red)"}" stroke-width="3"/>`,
+  ).join("");
+  $("#average").textContent = ms(stats.sum / stats.latencyCount);
+  $("#min").textContent = ms(stats.min);
+  $("#max").textContent = ms(stats.max);
+  chart = {
+    start,
+    end,
+    values: stats.trend.map((b) => (b.count ? b.sum / b.count : null)),
+  };
+  renderChart();
+  renderEvents(start);
 }
 
-// --- Config Logic ---
-async function loadConfig(renderForm = true) {
-  try {
-    const res = await fetch("/api/config");
-    currentConfig = await res.json();
-    if (renderForm) renderConfigForm();
-  } catch (e) {
-    alert("Failed to load config: " + e.message);
-  }
+function createRow(item) {
+  const t = item.target;
+  const row = document.createElement("div");
+  row.className = "target-grid target";
+  const type = t.protocol.startsWith("HTTP") ? "web" : t.protocol.toLowerCase();
+  row.innerHTML = `<div class="identity"><div class="symbol">${icon(type)}</div><div><b></b><small></small></div></div>
+  <span class="protocol"></span><div class="status"></div><div class="bars"></div>
+  <div class="readings"><span class="ratio number"></span><span class="delay number"></span></div>
+  <button class="icon-button edit" aria-label="编辑目标" title="编辑目标">${icon("edit")}</button>`;
+  const address =
+    t.host + (!t.host.includes("://") && t.port ? ":" + t.port : "");
+  row.querySelector(".identity b").textContent = t.name;
+  row.querySelector("small").textContent = address;
+  row.querySelector(".identity").title = t.name + " · " + address;
+  row.querySelector(".protocol").textContent = t.protocol;
+  row.querySelector(".edit").onclick = () => openEditor(t);
+  const bars = row.querySelector(".bars");
+  bars.onpointermove = (e) => {
+    const { left, width } = bars.getBoundingClientRect();
+    const i = Math.max(
+      0,
+      Math.min(BARS - 1, Math.floor(((e.clientX - left) / width) * BARS)),
+    );
+    const { bars: bins, start, end } = item.stats;
+    const bar = bins[i];
+    const time = dateTime(start + ((end - start) * i) / BARS);
+    tip(
+      e,
+      time +
+        "\n" +
+        (bar.count
+          ? "成功 " +
+            bar.ok +
+            " / " +
+            bar.count +
+            "    平均 " +
+            ms(bar.sum / bar.latencies) +
+            " ms"
+          : "暂无数据"),
+    );
+  };
+  bars.onpointerleave = hideTip;
+  return row;
 }
 
-function renderConfigForm() {
-  if (!currentConfig) return;
-  const tbody = document.getElementById("config-targets-body");
-  tbody.innerHTML = "";
-  (currentConfig.targets || []).forEach((t) => addConfigRow(t));
-
-  // Webhook Logic
-  const webhookBody = document.getElementById("config-webhooks-body");
-  webhookBody.innerHTML = "";
-  (currentConfig.alert?.webhooks || []).forEach((w) => addWebhookRow(w));
-
-  document.getElementById("config-retention").value =
-    currentConfig.data_retention_days || 3;
-}
-
-function addTargetRow() {
-  addConfigRow({
-    id: "t_" + Date.now(),
-    name: "SSH",
-    host: "localhost",
-    port: 22,
-    protocol: "TCP",
-    threshold: 3,
-  });
-}
-
-function addConfigRow(target) {
-  const tbody = document.getElementById("config-targets-body");
-  const row = document.createElement("tr");
-  row.className = "target-row";
-
-  const protoOptions = [
-    "TCP",
-    "ICMP",
-    "DNS",
-    "HTTP",
-    "HTTPS",
-    "HTTPHEAD",
-    "HTTPSHEAD",
-  ]
-    .map(
-      (p) =>
-        `<option value="${p}" ${target.protocol === p ? "selected" : ""}>${p}</option>`,
-    )
+function renderRow({ row, current_state: state, stats, latest }) {
+  const status = row.querySelector(".status");
+  status.className = "status " + (state === null ? "" : state ? "up" : "down");
+  status.innerHTML =
+    '<span class="dot"></span>' +
+    (state === null ? "待探测" : state ? "在线" : "离线");
+  status.title = latest?.message || "";
+  row.querySelector(".bars").innerHTML = stats.bars
+    .map((b) => {
+      const type = !b.count
+        ? ""
+        : b.ok === b.count
+          ? "ok"
+          : b.ok
+            ? "warn"
+            : "fail";
+      return '<i class="' + type + '"></i>';
+    })
     .join("");
-
-  row.innerHTML = `
-        <input type="hidden" class="c-id" value="${target.id}">
-        <td><input type="text" class="c-name" value="${target.name}"></td>
-        <td>
-            <select class="c-proto" onchange="updateRowState(this.closest('tr'), true)">
-                ${protoOptions}
-            </select>
-        </td>
-        <td><input type="text" class="c-host" value="${target.host}"></td>
-        <td><input type="number" class="c-port" value="${target.port !== null ? target.port : ""}" placeholder="N/A"></td>
-        <td><input type="number" class="c-threshold" value="${target.threshold || 3}" min="1" max="20" style="width: 60px;"></td>
-        <td><button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove()">Delete</button></td>
-    `;
-  tbody.appendChild(row);
-  updateRowState(row);
+  row.querySelector(".ratio").textContent = rate(stats.ok, stats.total);
+  const latency = latest?.latency_ms;
+  row.querySelector(".delay").innerHTML = Number.isFinite(latency)
+    ? ms(latency) + " <small>ms</small>"
+    : "—";
+  row.querySelector(".delay").title = latest
+    ? dateTime(latest.timestamp) + " " + (latest.message || "")
+    : "";
 }
-
-function updateRowState(row, fromUserChange = false) {
-  const proto = row.querySelector(".c-proto").value;
-  const portInput = row.querySelector(".c-port");
-
-  if (proto === "ICMP") {
-    portInput.disabled = true;
-    portInput.value = "";
-    portInput.placeholder = "N/A";
-  } else {
-    portInput.disabled = false;
-    const defPort = DEFAULT_PORTS[proto];
-    portInput.placeholder = defPort;
-    if (fromUserChange) {
-      portInput.value = defPort;
+function filterTargets() {
+  const term = $("#search").value.toLowerCase().trim();
+  const state = $("#filter").value;
+  let count = 0;
+  for (const { target: t, row, current_state } of targets.values()) {
+    row.hidden =
+      (state !== "all" && String(current_state) !== state) ||
+      ![t.name, t.host, t.protocol, String(t.port ?? "")].some((s) =>
+        s.toLowerCase().includes(term),
+      );
+    if (!row.hidden) count++;
+  }
+  $("#target-count").textContent = count;
+  $("#no-targets").hidden = count > 0;
+  $("#no-targets").textContent = targets.size
+    ? "没有匹配的监控目标"
+    : "暂无监控目标，点击「添加目标」开始探测";
+}
+function renderEvents(start) {
+  const events = [];
+  for (const item of targets.values()) {
+    for (const r of item.events) {
+      const time = Date.parse(r.timestamp);
+      if (time >= start)
+        events.push({ time, record: r, name: item.target.name });
     }
   }
-}
-
-// --- Webhook Logic ---
-function addWebhookRow(webhook) {
-  const tbody = document.getElementById("config-webhooks-body");
-  const row = document.createElement("tr");
-  row.className = "webhook-row";
-
-  // Default values
-  const id = webhook?.id || "w_" + Date.now();
-
-  // Defaults for new rows (Telegram)
-  const defName = "Telegram";
-  const defUrl = "https://api.telegram.org/bot<your_bot_token>/sendMessage";
-  const defTmpl =
-    '{"chat_id":"<your_chat_id>","text":"{{STATUS}} {{TARGET}} {{HOST}} {{TIME}} {{MESSAGE}}"}';
-
-  const name = webhook ? webhook.name || "" : defName;
-  const url = webhook ? webhook.url || "" : defUrl;
-  const tmpl = webhook ? webhook.template || "" : defTmpl;
-  const enabled = webhook?.enabled !== undefined ? webhook.enabled : true;
-  const priority = webhook?.priority || 1;
-
-  row.innerHTML = `
-        <input type="hidden" class="w-id" value="${id}">
-        <td><input type="checkbox" class="w-enabled" ${enabled ? "checked" : ""}></td>
-        <td><input type="text" class="w-name" value="${name}" placeholder="Name"></td>
-        <td>
-            <div style="display:flex; flex-direction:column; gap:4px;">
-                <input type="text" class="w-url" value="${url}" placeholder="https://..." style="width: 100%; box-sizing: border-box;">
-                <textarea class="w-template" placeholder='Optional Template JSON...' style="height: 40px; font-family:monospace; font-size:0.8rem; width: 100%; box-sizing: border-box; resize: none; white-space: nowrap; overflow: hidden;">${tmpl}</textarea>
-            </div>
-        </td>
-        <td style="vertical-align:top;"><input type="number" class="w-priority" value="${priority}" min="1" max="99" style="width: 60px; text-align: center;"></td>
-        <td style="vertical-align:top; white-space:nowrap;">
-            <button class="btn btn-secondary btn-sm" onclick="testWebhook(this.closest('tr'))">Test</button>
-            <button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove()">Del</button>
-        </td>
-    `;
-  tbody.appendChild(row);
-}
-
-async function testWebhook(row) {
-  const url = row.querySelector(".w-url").value.trim();
-  const tmplVal = row.querySelector(".w-template").value.trim();
-  const btn = row.querySelector(".btn-secondary");
-
-  if (!url) {
-    alert("Please enter a webhook URL");
-    return;
-  }
-
-  btn.disabled = true;
-  btn.textContent = "Testing...";
-
-  const payload = tmplVal
-    ? tmplVal
-        .replace(/\{\{TARGET\}\}/g, "Test Target")
-        .replace(/\{\{HOST\}\}/g, "127.0.0.1")
-        .replace(/\{\{STATUS\}\}/g, "🟢 UP")
-        .replace(/\{\{TIME\}\}/g, new Date().toLocaleString())
-        .replace(/\{\{MESSAGE\}\}/g, "This is a test message")
-    : JSON.stringify({
-        target: "Test Target",
-        host: "127.0.0.1",
-        status: "🟢 UP",
-        timestamp: new Date().toLocaleString(),
-        message: "This is a test message",
-      });
-
-  let parsed;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    parsed = { text: payload };
-  }
-
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(parsed),
+  events.sort((a, b) => b.time - a.time);
+  const rows = events
+    .slice(0, eventLog ? 20 : 5)
+    .map(({ time, record, name }) => {
+      const row = document.createElement("div");
+      row.className = "log-grid event";
+      row.innerHTML = `<time></time><span class="status ${record.success ? "up" : "down"}">${icon(record.success ? "recovered" : "failed")}${record.success ? "恢复在线" : "转为离线"}</span><b></b><span class="detail"></span>`;
+      row.querySelector("time").textContent = dateTime(time);
+      row.querySelector("b").textContent = name;
+      row.querySelector(".detail").textContent =
+        record.message || (record.success ? "连接恢复" : "连接失败");
+      return row;
     });
-    if (res.ok) {
-      btn.textContent = "✓ OK";
-      btn.style.color = "#22c55e";
-    } else {
-      btn.textContent = `✗ ${res.status}`;
-      btn.style.color = "#ef4444";
-    }
-  } catch (e) {
-    btn.textContent = "✗ Error";
-    btn.style.color = "#ef4444";
-  }
-
-  setTimeout(() => {
-    btn.textContent = "Test";
-    btn.style.color = "";
-    btn.disabled = false;
-  }, 3000);
+  $("#no-events").hidden = !!rows.length;
+  $("#events").replaceChildren(...rows);
 }
-
-async function saveConfig() {
-  // Collect Targets
-  const targets = [];
-  document.querySelectorAll("#config-targets-body tr").forEach((row) => {
-    const proto = row.querySelector(".c-proto").value;
-    let portVal = row.querySelector(".c-port").value;
-    let port = parseInt(portVal);
-
-    if (proto === "ICMP") {
-      port = null;
-    } else if (isNaN(port)) {
-      if (DEFAULT_PORTS[proto]) port = DEFAULT_PORTS[proto];
+function tip(e, text) {
+  const tip = $("#tooltip");
+  tip.textContent = text;
+  tip.hidden = false;
+  tip.style.left =
+    Math.max(6, Math.min(innerWidth - tip.offsetWidth - 8, e.clientX + 12)) +
+    "px";
+  tip.style.top = Math.max(6, e.clientY - tip.offsetHeight - 12) + "px";
+}
+function hideTip() {
+  $("#tooltip").hidden = true;
+}
+function renderChart() {
+  const plot = $("#plot");
+  if (!chart || !plot.clientWidth) return;
+  const { values, start, end } = chart;
+  const w = plot.clientWidth,
+    h = plot.clientHeight;
+  const max = Math.max(1, ...values);
+  const step = 10 ** Math.floor(Math.log10(max / 3));
+  const yMax = Math.ceil(max / 3 / step) * step * 3;
+  const left = String(yMax).length > 3 ? 47 : 34;
+  const x = (i) => left + ((w - left - 8) * i) / (values.length - 1);
+  const y = (value) => 8 + (1 - value / yMax) * (h - 36);
+  const parts = [
+    '<defs><linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)" stop-opacity=".23"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>',
+  ];
+  for (let i = 0; i <= 3; i++) {
+    const level = (yMax * i) / 3;
+    parts.push(`<text x="${left - 9}" y="${y(level) + 4}" text-anchor="end">${+level.toFixed(2)}</text>
+    <path d="M${left} ${y(level)}H${w - 6}" stroke="var(--line)" stroke-dasharray="3 4"/>`);
+  }
+  const multiDay = end - start > 86400000;
+  const marks = multiDay
+    ? Math.max(2, Math.min(6, Math.floor(w / 95)))
+    : w < 480
+      ? 3
+      : 6;
+  for (let i = 0; i <= marks; i++) {
+    const t = start + (i * (end - start)) / marks;
+    const label = dateTime(t, multiDay).slice(0, multiDay ? 11 : 5);
+    parts.push(
+      `<text x="${x((i / marks) * (values.length - 1))}" y="${h - 1}" text-anchor="${!i ? "start" : i === marks ? "end" : "middle"}">${i === marks ? "现在" : label}</text>`,
+    );
+  }
+  let first = -1,
+    last = -1,
+    path = "";
+  values.forEach((v, i) => {
+    if (v === null) return;
+    last = i;
+    if (first === -1) first = i;
+    path += (first === i ? "M" : "L") + x(i).toFixed(2) + " " + y(v).toFixed(2);
+    if (values[i + 1] == null) {
+      parts.push(`<path d="${path}L${x(i)} ${y(0)}H${x(first)}Z" fill="url(#fill)"/>
+      <path d="${path}" fill="none" stroke="var(--accent)" stroke-linejoin="round" stroke-width="1.8"/>`);
+      if (first === i)
+        parts.push(
+          `<circle cx="${x(i)}" cy="${y(v)}" r="2.5" fill="var(--accent)"/>`,
+        );
+      path = "";
+      first = -1;
     }
-
-    targets.push({
-      id: row.querySelector(".c-id").value,
-      name: row.querySelector(".c-name").value,
-      host: row.querySelector(".c-host").value,
-      port: isNaN(port) ? null : port,
-      protocol: proto,
-      threshold: parseInt(row.querySelector(".c-threshold").value) || 3,
-    });
   });
-
-  // Collect Webhooks
-  const webhooks = [];
-  document.querySelectorAll("#config-webhooks-body tr").forEach((row) => {
-    const tmplVal = row.querySelector(".w-template").value.trim();
-    webhooks.push({
-      id: row.querySelector(".w-id").value,
-      name: row.querySelector(".w-name").value,
-      url: row.querySelector(".w-url").value,
-      template: tmplVal ? tmplVal : null,
-      enabled: row.querySelector(".w-enabled").checked,
-      priority: parseInt(row.querySelector(".w-priority").value) || 1,
-    });
-  });
-
-  const newConfig = {
-    targets: targets,
-    alert: {
-      enabled: true,
-      webhooks: webhooks,
-    },
-    data_retention_days:
-      parseInt(document.getElementById("config-retention").value) || 3,
+  if (last !== -1) {
+    parts.push(`<circle cx="${x(last)}" cy="${y(values[last])}" r="5.5" fill="var(--accent)" opacity=".22"/>
+    <circle cx="${x(last)}" cy="${y(values[last])}" r="3" fill="var(--accent)"/>`);
+  } else
+    parts.push(
+      `<text x="${w / 2}" y="${h / 2 - 4}" text-anchor="middle">暂无成功探测样本</text>`,
+    );
+  plot.innerHTML =
+    '<svg width="100%" height="100%">' +
+    parts.join("") +
+    "</svg><i hidden></i>";
+  const ruler = plot.querySelector("i");
+  plot.onpointermove = (e) => {
+    const i = Math.max(
+      0,
+      Math.min(
+        values.length - 1,
+        Math.round(
+          ((e.clientX - plot.getBoundingClientRect().left - left) /
+            (w - left - 8)) *
+            (values.length - 1),
+        ),
+      ),
+    );
+    ruler.hidden = false;
+    ruler.style.left = x(i) + "px";
+    tip(
+      e,
+      dateTime(start + ((end - start) * i) / values.length) +
+        "\n" +
+        (values[i] == null
+          ? "无延迟数据"
+          : "平均延迟 " + ms(values[i]) + " ms"),
+    );
   };
-
-  try {
-    const res = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(newConfig),
-    });
-    const result = await res.json();
-
-    if (result.success) {
-      alert("Configuration saved successfully!");
-      currentConfig = newConfig;
-      retentionDays = newConfig.data_retention_days;
-      // Update dropdown
-      const retentionOpt = document.querySelector('option[value="retention"]');
-      if (retentionOpt)
-        retentionOpt.text = `Retention Policy (${retentionDays} Days)`;
-
-      toggleSettings(); // Switch back to dashboard
-    } else {
-      alert("Error saving config: " + (result.error || JSON.stringify(result)));
-    }
-  } catch (e) {
-    alert("Network error: " + e.message);
-  }
+  plot.onpointerleave = () => {
+    ruler.hidden = true;
+    hideTip();
+  };
 }
 
-// Init
-init();
+function route() {
+  eventLog = location.hash === "#events";
+  $("#page-title").textContent = eventLog ? "事件日志" : "网络概览";
+  $("#overview").hidden = eventLog;
+  $(".event-head").hidden = eventLog;
+  $(".footnote").hidden = !eventLog;
+  document.querySelectorAll("nav a").forEach((a) => {
+    if (a.hash === (eventLog ? "#events" : "#overview"))
+      a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  if (serverTime) schedule();
+  window.scrollTo(0, 0);
+}
+
+$(".ranges").onclick = (e) => {
+  const button = e.target.closest("button");
+  if (!button || button.dataset.seconds === seconds) return;
+  seconds = button.dataset.seconds;
+  $(".ranges [aria-pressed=true]").setAttribute("aria-pressed", "false");
+  button.setAttribute("aria-pressed", "true");
+  connect();
+};
+$("#filter").onchange = filterTargets;
+$("#search").oninput = filterTargets;
+window.addEventListener("hashchange", route);
+new ResizeObserver(renderChart).observe($("#plot"));
+route();
+connect();

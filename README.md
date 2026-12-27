@@ -2,41 +2,41 @@
 
 一个基于 Rust 的轻量级网络监控工具，支持 TCP、ICMP (Ping)、DNS 以及 HTTP/HTTPS 协议监控，提供现代化 Web 界面和灵活的 Webhook 告警功能。
 
-## 逻辑结构 (Logical Structure)
+## 调度与状态
 
-本项目采用异步并发模型（Tokio），主要由以下几个核心模块组成：
+- 每个目标从启动起独立按 10 秒周期探测，全局最多 64 个并发探测。同一目标不会重叠执行。
+- 首次样本确认初始状态，不发送告警。此后连续 `threshold` 次探测结果与已确认状态相反才切换，默认 3 次。修改阈值会清零待确认计数。
+- 名称变更保留历史。变更主机、端口或协议会创建新的探测任务并重置状态与记录。删除目标也会清除历史。
+- 可用率按选定时间内成功样本占比计算。平均延迟只统计成功且有延迟数据的样本。事件日志显示所选时段内最近 20 条已确认的状态变化。
 
-### 1. 核心监控模块 (`monitor.rs`)
+## 配置与持久化
 
-- **Probe Loop**: 主循环定期遍历所有监控目标 (Target)。
-- **并发探测**: 针对每个目标启动异步任务进行探测 (TCP connect, ICMP ping, DNS query, HTTP/HTTPS request)。
-- **状态管理**: 使用 `DashMap` (线程安全的 HashMap) 存储所有目标的实时状态 (`MonitorStatus`)。
-- **状态确认机制**:
-  - 首次启动时立即确认状态。
-  - 状态变更（UP <-> DOWN）需要经过多次探测确认（防抖动）。
-- **配置热重载**: 监听配置文件变化，通过 Hash 比对智能更新监控列表，避免不必要的重启。
+- `config.json` 只保存用户配置。每秒检查磁盘变化，解析或校验失败时沿用上一次有效配置。首次升级时，若无 `state.json` 且目标 ID 没有旧缓存，会从旧配置读取 `last_known_state`。下次通过网页保存时移除此字段。
+- `state.json` 保存已确认状态和待确认次数。状态改变后每秒合并写入，退出时再写一次。
+- `cache.json` 在 SIGINT 或 SIGTERM 时保存历史，支持读取旧版缓存。进程异常退出时可能丢失上次正常关机后的探测记录。旧缓存中没有明确标记的状态变更不会生成事件。
+- 保留期为 1–365 天，默认 3 天。恢复、修改保留期和写入新样本时按实际时间清理。
+- 每个实例应使用独立工作目录。指定 `-c` 仅改变配置文件路径，状态和缓存文件仍位于工作目录。
 
-### 2. Web 服务模块 (`web.rs` & Frontend)
+## Web API
 
-- **Axum Server**: 提供 HTTP API 和静态文件服务（嵌入式静态资源）。
-- **API**:
-  - `GET /api/events`: SSE 实时事件流（初始状态 + 实时更新）。
-  - `GET /api/config`: 获取当前配置。
-  - `POST /api/config`: 更新配置（支持前端直接修改）。
-- **Frontend**: 单页应用 (SPA)，通过 SSE 实时获取状态更新，支持深色模式 (Dark Mode)，提供可视化配置管理界面。
+- `GET /api/config` 返回配置及版本标识 `ETag`。调用 `POST /api/config` 提交完整配置时可带 `If-Match`，避免覆盖较新的版本。发生配置冲突时返回 HTTP 409。
+- `GET /api/events?seconds=3600` 以 SSE 订阅最近一小时。省略 `seconds` 时返回整个保留期。更改配置、重新连接或订阅积压后，使用新快照替换本地数据。
+- `init` 事件包含 `now`（毫秒）、`data_retention_days` 和 `targets`。目标包含 `target`、`current_state`、`latest`、`records` 与 `events`。记录从新到旧排列，每项为 `[时间戳毫秒, 是否成功, 延迟毫秒或 null]`。
+- `update` 事件仅包含 `id`、`current_state` 和一条 `record`。其中 `record.changed` 为真时才生成事件。旧版 SSE 客户端需要同步升级。
 
-### 3. 数据持久化与缓存 (`main.rs` & `config.rs`)
+## Webhook 告警
 
-- **Config Persistence**: 配置文件 (`config.json`) 是单一数据源 (Source of Truth)。修改配置会自动保存到磁盘。
-- **Cache System**:
-  - **Graceful Shutdown**: 程序接收到终止信号 (SIGINT/SIGTERM) 时，会将当前的监控状态（如历史延迟数据、当前状态）序列化保存到 `cache.json`。
-  - **Restore**: 下次启动时优先加载缓存，恢复之前的监控上下文，避免数据断层。
+- 同级并发发送，优先级数字越小越先发送。同组有任意成功就停止，全部失败才会尝试下一组。
+- 每次请求超时 5 秒。网络错误、HTTP 408、429 及 5xx 最多重试两次，分别等待 1 秒和 2 秒。失败会写入日志。
+- 模板支持 JSON 字符串值或纯文本。可使用 `{{TARGET}}`、`{{HOST}}`、`{{STATUS}}`、`{{TIME}}`、`{{MESSAGE}}`。网页测试从浏览器发出请求，实际告警由服务端发送。
+- 告警队列保存在内存中，容量为 256 条。队列满时记录发送失败，关闭时最多等待 30 秒。
 
-### 4. 告警模块 (`alert.rs`)
+## 测试
 
-- **Webhook**: 支持配置多个 Webhook 端点，当目标状态发生确认变更时，异步发送 HTTP POST 请求。
-- **Template**: 支持自定义 JSON 告警模版，支持变量替换（如 `{{TARGET}}`, `{{STATUS}}` 等）。
-- **Retry**: 内置简单的错误重试和详细的日志记录。
+```bash
+cargo test
+node --test tests/metrics.test.cjs
+```
 
 ## 编译指南 (Build)
 
@@ -69,6 +69,7 @@ make aarch64
       "name": "Local SSH",
       "host": "127.0.0.1",
       "protocol": "TCP",
+      "threshold": 3,
       "port": 22
     },
     {
@@ -85,6 +86,7 @@ make aarch64
       {
         "id": "w_1",
         "name": "Telegram",
+        "priority": 1,
         "url": "https://api.telegram.org/bot<TOKEN>/sendMessage",
         "template": "{ \"chat_id\": \"<CHAT_ID>\", \"text\": \"{{STATUS}} {{TARGET}} {{HOST}} {{TIME}} {{MESSAGE}}\" }",
         "enabled": true

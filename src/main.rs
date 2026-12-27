@@ -1,18 +1,19 @@
 mod alert;
 mod config;
+mod history;
 mod model;
 mod monitor;
 mod web;
 
-use dashmap::DashMap;
 use std::env;
-use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, watch};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use web::AppState;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     // Parse command line arguments
     let args: Vec<String> = env::args().collect();
     let mut config_path = "config.json".to_string();
@@ -46,127 +47,48 @@ async fn main() {
         i += 1;
     }
 
-    // Initialize config path
-    config::init_config_path(config_path);
-
-    // Initialize logging
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "netwatch=info,tower_http=debug".into()),
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "netwatch=info".into()),
         ))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    // 1. 加载配置
-    let initial_config = match config::load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to load configuration: {}", e);
-            return;
-        }
-    };
-
-    // 2. 初始化 State
-    let status_map = Arc::new(DashMap::new());
-    for target in &initial_config.targets {
-        status_map.insert(target.id.clone(), model::MonitorStatus::new(target.clone()));
-    }
-
-    // 尝试加载缓存
-    load_cache(&status_map);
-
-    // 3. 创建通道
-    let (monitor_tx, monitor_rx) = mpsc::channel(100);
-    let (config_tx, config_rx) = watch::channel(initial_config);
-    let (broadcast_tx, _) = broadcast::channel(100);
-    let (shutdown_tx, _) = broadcast::channel(1);
-
-    // 4. 启动配置持久化任务 (Config Writer)
-    let persistence_map = status_map.clone();
-    let persistence_config_tx = config_tx.clone();
-
-    tokio::spawn(async move {
-        monitor::config_persistence_task(monitor_rx, persistence_map, persistence_config_tx).await;
-    });
-
-    // 5. 启动后台探测任务 (Monitor Loop)
-    let monitor_map = status_map.clone();
-    let monitor_config_rx = config_rx.clone();
-    let monitor_broadcast_tx = broadcast_tx.clone();
-    tokio::spawn(async move {
-        monitor::start_monitor_loop(
-            monitor_map,
-            monitor_tx,
-            monitor_config_rx,
-            monitor_broadcast_tx,
-        )
-        .await;
-    });
-
-    // 6. 启动 Web 服务
-    let app_state = AppState {
-        status_map: status_map.clone(),
-        config_tx,
-        config_rx,
-        broadcast_tx,
-        shutdown_tx: shutdown_tx.clone(),
-    };
-
-    let app = web::app(app_state);
+    let path = PathBuf::from(config_path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    anyhow::ensure!(
+        parent.canonicalize()? != env::current_dir()?
+            || ![history::STATE, history::CACHE, "cache.json.tmp"]
+                .iter()
+                .any(|&file| path.file_name() == Some(file.as_ref())),
+        "Config path overlaps a runtime file"
+    );
+    let store = config::Store::open(path).await?;
     let addr = "0.0.0.0:3000";
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let (commands, rx) = mpsc::channel(64);
+    let (alerts, alert_rx) = mpsc::channel(256);
+    let (shutdown, stop) = watch::channel(false);
+    let delivery = tokio::spawn(alert::run(alert_rx));
+    let engine = tokio::spawn(monitor::run(store, rx, alerts, stop.clone()));
     tracing::info!("Web Server listening on http://{}", addr);
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(status_map.clone(), shutdown_tx))
-        .await
-        .unwrap();
+    let result = axum::serve(listener, web::app(AppState { commands, stop }))
+        .with_graceful_shutdown(shutdown_signal(shutdown.clone()))
+        .await;
+    shutdown.send_replace(true);
+    engine.await?;
+    match tokio::time::timeout(Duration::from_secs(30), delivery).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("Timed out draining pending webhooks"),
+    }
+    result?;
+    Ok(())
 }
 
-const CACHE_FILE: &str = "cache.json";
-
-fn save_cache(state: &DashMap<String, model::MonitorStatus>) {
-    tracing::info!("Saving monitor cache to {}", CACHE_FILE);
-    let items: Vec<model::MonitorStatus> = state.iter().map(|v| v.value().clone()).collect();
-    match serde_json::to_string(&items) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(CACHE_FILE, json) {
-                tracing::error!("Failed to write cache file: {}", e);
-            }
-        }
-        Err(e) => tracing::error!("Failed to serialize cache: {}", e),
-    }
-}
-
-fn load_cache(state: &DashMap<String, model::MonitorStatus>) {
-    if !std::path::Path::new(CACHE_FILE).exists() {
-        return;
-    }
-    tracing::info!("Loading monitor cache from {}", CACHE_FILE);
-    match std::fs::read_to_string(CACHE_FILE) {
-        Ok(content) => {
-            match serde_json::from_str::<Vec<model::MonitorStatus>>(&content) {
-                Ok(items) => {
-                    for item in items {
-                        // 我们只恢复 targets 列表中存在的 target 的状态
-                        if let Some(mut existing) = state.get_mut(&item.target.id) {
-                            existing.records = item.records;
-                            existing.current_state = item.current_state;
-                            tracing::info!("Restored cache for target: {}", item.target.name);
-                        }
-                    }
-                }
-                Err(e) => tracing::error!("Failed to parse cache file: {}", e),
-            }
-        }
-        Err(e) => tracing::error!("Failed to read cache file: {}", e),
-    }
-}
-
-async fn shutdown_signal(
-    state: Arc<DashMap<String, model::MonitorStatus>>,
-    shutdown_tx: broadcast::Sender<()>,
-) {
+async fn shutdown_signal(shutdown: watch::Sender<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -189,9 +111,9 @@ async fn shutdown_signal(
         _ = terminate => {},
     }
 
-    tracing::info!("Shutdown signal received, saving cache...");
-    // Send shutdown signal to all SSE connections
-    let _ = shutdown_tx.send(());
-    save_cache(&state);
-    tracing::info!("Goodbye!");
+    tracing::info!("Stopping monitoring, saving cache and draining alerts");
+    shutdown.send_replace(true);
 }
+
+#[cfg(test)]
+mod tests;

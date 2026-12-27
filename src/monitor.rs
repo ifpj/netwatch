@@ -1,15 +1,17 @@
-use crate::config;
-use crate::model::{AppConfig, MonitorStatus, ProbeRecord, Protocol, Target};
-use chrono::Local;
-use dashmap::DashMap;
+use crate::alert::Alert;
+use crate::config::Store;
+use crate::history::{self, StatusMap};
+use crate::model::{AppConfig, MonitorStatus, ProbeRecord, Protocol, Snapshot, Target, Update};
+use chrono::{Local, TimeDelta};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch};
-use tokio::time::{sleep, Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::{interval, Duration, Instant, MissedTickBehavior};
 use trust_dns_resolver::TokioAsyncResolver;
 
-// Protocol Probes
 #[async_trait::async_trait]
 trait Probe {
     async fn probe(&self, target: &Target) -> (bool, Option<f32>, Option<String>);
@@ -193,302 +195,322 @@ impl Probe for DnsProbe {
     }
 }
 
-// ----------------------------------------------------------------
+pub type Subscription = (Snapshot, broadcast::Receiver<Option<String>>);
 
-pub enum MonitorEvent {
-    StateChanged(String, bool), // id, new_state
+pub enum Command {
+    Get(oneshot::Sender<(String, AppConfig)>),
+    Save {
+        config: AppConfig,
+        expected: Option<String>,
+        reply: oneshot::Sender<anyhow::Result<()>>,
+    },
+    Subscribe {
+        seconds: Option<u64>,
+        reply: oneshot::Sender<Subscription>,
+    },
 }
 
-pub async fn start_monitor_loop(
-    state: Arc<DashMap<String, MonitorStatus>>,
-    tx: mpsc::Sender<MonitorEvent>,
-    mut config_rx: watch::Receiver<AppConfig>,
-    broadcast_tx: broadcast::Sender<String>,
-) {
-    tracing::info!("Starting monitoring engine...");
-
-    // 我们需要一个循环来管理"探测循环"。
-    // 当配置更新时，我们需要更新探测列表。
-    // 简单的做法是：每次循环检查是否有配置更新，如果有，更新本地 targets 列表。
-
-    // 初始化 targets
-    let mut current_targets_hash = hash_targets(&config_rx.borrow().targets);
-    let mut targets = config_rx.borrow().targets.clone();
-
-    // 初始同步
-    {
-        let new_ids: std::collections::HashSet<String> =
-            targets.iter().map(|t| t.id.clone()).collect();
-        state.retain(|k, _| new_ids.contains(k));
-        for target in &targets {
-            if !state.contains_key(&target.id) {
-                tracing::debug!(
-                    "Initializing monitor for {}: last_known_state={:?}",
-                    target.name,
-                    target.last_known_state
-                );
-                state.insert(target.id.clone(), MonitorStatus::new(target.clone()));
-            } else if let Some(mut entry) = state.get_mut(&target.id) {
-                entry.value_mut().target = target.clone();
-            }
-        }
-    }
-
-    loop {
-        // 1. 执行探测
-        let mut handles = vec![];
-        let retention_days = config_rx.borrow().data_retention_days; // 获取 retention
-
-        for target in targets.clone() {
-            let state_clone = state.clone();
-            let tx_clone = tx.clone();
-            let alert_config = config_rx.borrow().alert.clone();
-            let broadcast_tx_clone = broadcast_tx.clone();
-
-            handles.push(tokio::spawn(async move {
-                probe_target(
-                    &state_clone,
-                    target,
-                    tx_clone,
-                    &alert_config,
-                    retention_days,
-                    broadcast_tx_clone,
-                )
-                .await;
-            }));
-        }
-
-        // 等待所有探测完成
-        for handle in handles {
-            let _ = handle.await;
-        }
-
-        // 2. 休眠或等待配置变更
-        let reload = tokio::select! {
-            _ = sleep(Duration::from_secs(10)) => {
-                false
-            },
-            res = config_rx.changed() => {
-                res.is_ok()
-            }
-        };
-
-        if reload {
-            let new_config = config_rx.borrow_and_update();
-            let new_targets_hash = hash_targets(&new_config.targets);
-
-            // 只有当 targets 列表的关键属性发生变化时才重载
-            if new_targets_hash != current_targets_hash {
-                tracing::info!("Configuration changed, reloading monitors...");
-                current_targets_hash = new_targets_hash;
-                targets = new_config.targets.clone();
-
-                // Sync DashMap
-                let new_ids: std::collections::HashSet<String> =
-                    targets.iter().map(|t| t.id.clone()).collect();
-                state.retain(|k, _| new_ids.contains(k));
-                for target in &targets {
-                    if !state.contains_key(&target.id) {
-                        state.insert(target.id.clone(), MonitorStatus::new(target.clone()));
-                    } else if let Some(mut entry) = state.get_mut(&target.id) {
-                        entry.value_mut().target = target.clone();
-                    }
-                }
-            } else {
-                // 如果只是状态变更（例如持久化任务写回了 last_known_state），
-                // 或者是 retention days 变更，我们不需要完全重载 targets，
-                // 但我们可能需要更新 loop 中的 retention days 变量（下一轮循环会自动获取）。
-                // 所以这里什么都不做，或者只更新 targets 变量以防万一。
-                targets = new_config.targets.clone();
-            }
-        }
-    }
+struct Sample {
+    id: String,
+    worker: tokio::task::Id,
+    record: ProbeRecord,
 }
 
-// 简单的 hash 函数，用于比较 targets 是否实质性变更
-fn hash_targets(targets: &[Target]) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    targets.hash(&mut hasher); // Target now implements Hash (ignoring last_known_state)
-    hasher.finish()
-}
-
-async fn probe_target(
-    state: &Arc<DashMap<String, MonitorStatus>>,
-    target: Target,
-    tx: mpsc::Sender<MonitorEvent>,
-    alert_config: &crate::model::AlertConfig,
-    retention_days: u64,
-    broadcast_tx: broadcast::Sender<String>,
-) {
-    // 根据协议选择 Probe
-    let probe_impl: Box<dyn Probe + Send + Sync> = match target.protocol {
+async fn probe_loop(target: Target, tx: mpsc::Sender<Sample>, permits: Arc<Semaphore>) {
+    let probe: Box<dyn Probe + Send + Sync> = match target.protocol {
         Protocol::Tcp => Box::new(TcpProbe),
         Protocol::Icmp => Box::new(IcmpProbe),
         Protocol::Dns => Box::new(DnsProbe),
         Protocol::Http | Protocol::Https => Box::new(HttpProbe),
         Protocol::HttpHead | Protocol::HttpsHead => Box::new(HeadProbe),
     };
-
-    let (success, latency, message) = probe_impl.probe(&target).await;
-
-    if let Some(mut entry) = state.get_mut(&target.id) {
-        let status = entry.value_mut();
-
-        // 如果是第一次探测（records 为空），且当前探测成功，且当前状态为 false（默认），
-        // 且 target.last_known_state 为 None 或 false，
-        // 这通常意味着这是程序启动后的第一次成功探测。
-        // 为了避免产生 "false -> true" 的日志（如果我们认为它本来就该是 true），
-        // 我们可以静默更新状态，不触发 Event。
-        // 但如果 last_known_state 是 true，MonitorStatus::new 会初始化为 true，所以不会触发变更。
-        // 所以问题在于：新添加的 target 默认 last_known_state 是 None -> false。
-        // 当第一次探测成功时，会 false -> true。
-        // 用户希望这被视为"初始状态确认"，而不是"变更"。
-        // 我们可以增加一个字段 initialized? 或者判断 records.len() == 0。
-        // 这里我们在 push record 之前判断。
-
-        let is_first_record = status.records.is_empty();
-
+    let mut ticks = interval(Duration::from_secs(10));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        let (success, latency_ms, message) = {
+            let _permit = permits.acquire().await.expect("probe semaphore");
+            tokio::time::timeout(Duration::from_secs(10), probe.probe(&target))
+                .await
+                .unwrap_or_else(|_| (false, None, Some("Timeout".into())))
+        };
         let record = ProbeRecord {
             timestamp: Local::now(),
-            latency_ms: latency,
+            latency_ms,
             success,
-            message: message.clone(),
+            message,
+            changed: false,
         };
-
-        status.records.push_front(record);
-
-        // 计算 limit: days * 24h * 60m * 6 (10s interval)
-        // 10s interval is hardcoded in loop currently.
-        let limit = retention_days * 24 * 3600 / 10;
-        let limit = if limit == 0 { 60 } else { limit as usize }; // 至少保留一点
-
-        if status.records.len() > limit {
-            status.records.pop_back();
+        if tx
+            .send(Sample {
+                id: target.id.clone(),
+                worker: tokio::task::id(),
+                record,
+            })
+            .await
+            .is_err()
+        {
+            return;
         }
-
-        // 防抖动逻辑：连续失败/成功 3 次才切换状态
-        // 但是这里我们只存储了 ProbeRecord，每次 probe 只产生一个 record。
-        // 我们需要检查最近 3 次记录。
-        // 如果当前状态是 UP (true)，我们需要连续 3 次失败 (false) 才切换为 DOWN。
-        // 如果当前状态是 DOWN (false)，我们需要连续 3 次成功 (true) 才切换为 UP。
-
-        let check_count = if target.threshold == 0 {
-            1
-        } else {
-            target.threshold as usize
-        };
-        let mut should_switch = false;
-
-        if is_first_record {
-            // 首次探测特殊处理：
-            // 1. 如果 last_known_state 为 None，我们需要确立初始状态并持久化（无论成功失败）。
-            // 2. 如果探测结果与当前默认状态不一致，需要修正并持久化。
-            if target.last_known_state.is_none() || status.current_state != success {
-                tracing::info!(
-                    "Initial state confirmed for {}: {}",
-                    target.name,
-                    if success { "UP" } else { "DOWN" }
-                );
-                status.current_state = success;
-                let _ = tx
-                    .send(MonitorEvent::StateChanged(target.id.clone(), success))
-                    .await;
-            }
-        } else if status.records.len() >= check_count {
-            let recent_records: Vec<bool> = status
-                .records
-                .iter()
-                .take(check_count)
-                .map(|r| r.success)
-                .collect();
-            if recent_records.len() == check_count {
-                // 如果所有最近记录都与当前状态相反，则切换
-                // 比如当前是 true，最近是 [false, false, false]，则切换。
-                if recent_records.iter().all(|&s| s != status.current_state) {
-                    should_switch = true;
-                }
-            }
-        } else {
-            // 初始阶段，数据不足 3 次，如果状态不一致，直接切换（快速启动）
-            if status.current_state != success {
-                should_switch = true;
-            }
-        }
-
-        if should_switch {
-            tracing::info!(
-                "State changed for {}: {} -> {}",
-                target.name,
-                status.current_state,
-                !status.current_state
-            );
-            status.current_state = !status.current_state;
-
-            // 1. 发送 Webhook
-            let target_clone = target.clone();
-            let alert_config_clone = alert_config.clone();
-            let message_clone = message.clone();
-
-            if alert_config_clone.enabled {
-                tokio::spawn(async move {
-                    let _ = crate::alert::send_alert(
-                        &target_clone,
-                        success,
-                        &alert_config_clone,
-                        message_clone.as_deref(),
-                    )
-                    .await;
-                });
-            }
-
-            // 2. 触发持久化
-            let _ = tx
-                .send(MonitorEvent::StateChanged(target.id.clone(), success))
-                .await;
-        }
-
-        // Broadcast update
-        let status_json = serde_json::to_string(entry.value()).unwrap_or_default();
-        let _ = broadcast_tx.send(status_json);
     }
 }
 
-pub async fn config_persistence_task(
-    mut rx: mpsc::Receiver<MonitorEvent>,
-    state: Arc<DashMap<String, MonitorStatus>>,
-    config_watch: watch::Sender<AppConfig>, // 用于获取最新配置
-) {
-    while let Some(MonitorEvent::StateChanged(id, new_state)) = rx.recv().await {
-        // 更新内存状态
-        if let Some(mut entry) = state.get_mut(&id) {
-            entry.value_mut().target.last_known_state = Some(new_state);
+struct Engine {
+    store: Store,
+    statuses: StatusMap,
+    workers: HashMap<String, JoinHandle<()>>,
+    permits: Arc<Semaphore>,
+    samples: mpsc::Sender<Sample>,
+    alerts: mpsc::Sender<Alert>,
+    updates: broadcast::Sender<Option<String>>,
+    dirty: bool,
+}
+
+impl Engine {
+    fn reconcile(&mut self) {
+        let config = &self.store.current;
+        let ids: HashSet<_> = config.targets.iter().map(|t| &t.id).collect();
+        self.statuses.retain(|id, _| ids.contains(id));
+        self.workers.retain(|id, worker| {
+            if ids.contains(id) {
+                return true;
+            }
+            worker.abort();
+            false
+        });
+        let cutoff = Local::now() - TimeDelta::days(config.data_retention_days as i64);
+        for target in &config.targets {
+            let status = self
+                .statuses
+                .entry(target.id.clone())
+                .or_insert_with(|| MonitorStatus::new(target.clone()));
+            if !status.target.same_endpoint(target) {
+                if let Some(worker) = self.workers.remove(&target.id) {
+                    worker.abort();
+                }
+            }
+            status.reconfigure(target, cutoff);
+            self.workers.entry(target.id.clone()).or_insert_with(|| {
+                tokio::spawn(probe_loop(
+                    target.clone(),
+                    self.samples.clone(),
+                    self.permits.clone(),
+                ))
+            });
         }
+        self.dirty = true;
+        // 通知所有订阅者重取快照，包含删除、排序和保留期变更。
+        let _ = self.updates.send(None);
+    }
 
-        // 获取当前完整配置快照
-        let mut current_config = config_watch.borrow().clone();
-
-        // 更新 targets 中的状态
-        for t in &mut current_config.targets {
-            if t.id == id {
-                t.last_known_state = Some(new_state);
-                break;
+    fn observe(&mut self, sample: Sample) {
+        // 任务取消时，队列内可能还有同 ID 的旧探测结果。
+        if self.workers.get(&sample.id).map(JoinHandle::id) != Some(sample.worker) {
+            return;
+        }
+        let status = self.statuses.get_mut(&sample.id).expect("active target");
+        let config = &self.store.current;
+        let before = status.runtime;
+        let cutoff = sample.record.timestamp - TimeDelta::days(config.data_retention_days as i64);
+        let record = status.record(sample.record, cutoff).clone();
+        self.dirty |= before != status.runtime;
+        if record.changed {
+            tracing::info!(
+                "Confirmed state for {}: {}",
+                status.target.name,
+                record.success
+            );
+            if config.alert.enabled && config.alert.webhooks.iter().any(|w| w.enabled) {
+                let alert = Alert {
+                    target: status.target.clone(),
+                    record: record.clone(),
+                    config: config.alert.clone(),
+                };
+                if let Err(e) = self.alerts.try_send(alert) {
+                    tracing::error!("Alert for {} could not be queued: {e}", sample.id);
+                }
             }
         }
-
-        // 保存
-        if let Err(e) = config::save_config(&current_config) {
-            tracing::error!("Failed to save config with new state: {}", e);
-        } else {
-            // 关键修复：保存后必须更新 config_watch 中的值，否则下次获取的还是旧的 initial_config，
-            // 导致其他 target 的状态回退为 null。
-            // 使用 send_if_modified 或 send 都可以，但要注意这会触发 loop 的 changed()。
-            // 我们已经在 loop 中处理了 hash 比较，所以这里触发是安全的。
-            let _ = config_watch.send(current_config);
-
-            tracing::info!("Config saved with updated state for target {}", id);
+        if self.updates.receiver_count() > 0 {
+            let update = Update {
+                id: &sample.id,
+                current_state: status.runtime.current_state,
+                record: &record,
+            };
+            let _ = self.updates.send(Some(
+                serde_json::to_string(&update).expect("serialize update"),
+            ));
         }
+    }
+
+    fn subscribe(&self, seconds: Option<u64>) -> Subscription {
+        let config = &self.store.current;
+        let now = Local::now();
+        let max = config.data_retention_days * 86_400;
+        let cutoff = now - TimeDelta::seconds(seconds.unwrap_or(max).clamp(1, max) as i64);
+        let targets = config
+            .targets
+            .iter()
+            .map(|t| self.statuses[&t.id].view(cutoff))
+            .collect();
+        // 在同一轮处理快照与订阅，不会漏掉或重复应用增量。
+        (
+            Snapshot {
+                targets,
+                data_retention_days: config.data_retention_days,
+                now: now.timestamp_millis(),
+            },
+            self.updates.subscribe(),
+        )
+    }
+
+    async fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Get(reply) => {
+                let _ = reply.send((self.store.revision.clone(), self.store.current.clone()));
+            }
+            Command::Subscribe { seconds, reply } => {
+                let _ = reply.send(self.subscribe(seconds));
+            }
+            Command::Save {
+                config,
+                expected,
+                reply,
+            } => {
+                let result = self.store.save(config, expected.as_deref()).await;
+                if result.is_ok() {
+                    self.reconcile();
+                }
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.dirty {
+            match history::save_state(&self.statuses).await {
+                Ok(()) => self.dirty = false,
+                Err(e) => tracing::error!("Cannot save state: {e}"),
+            }
+        }
+    }
+}
+
+pub async fn run(
+    store: Store,
+    mut commands: mpsc::Receiver<Command>,
+    alerts: mpsc::Sender<Alert>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let (samples, mut rx) = mpsc::channel(256);
+    let statuses = history::restore(&store).await;
+    let mut engine = Engine {
+        store,
+        statuses,
+        workers: HashMap::new(),
+        permits: Arc::new(Semaphore::new(64)),
+        samples,
+        alerts,
+        updates: broadcast::channel(1024).0,
+        dirty: false,
+    };
+    engine.reconcile();
+    let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = stop.changed() => break,
+            cmd = commands.recv() => match cmd {
+                Some(cmd) => engine.command(cmd).await,
+                None => break,
+            },
+            Some(sample) = rx.recv() => engine.observe(sample),
+            _ = tick.tick() => {
+                match engine.store.reload().await {
+                    Ok(true) => engine.reconcile(),
+                    Err(e) => tracing::warn!("Keeping last valid configuration: {e}"),
+                    Ok(false) => {}
+                }
+                engine.flush().await;
+            }
+        }
+    }
+    for worker in engine.workers.values() {
+        worker.abort();
+    }
+    rx.close();
+    while let Some(sample) = rx.recv().await {
+        engine.observe(sample);
+    }
+    drop(engine.alerts);
+    if let Err(e) = history::save_state(&engine.statuses).await {
+        tracing::error!("Cannot save state: {e}");
+    }
+    if let Err(e) = history::save_cache(&engine.statuses) {
+        tracing::error!("Cannot save history: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{sample, target};
+
+    #[tokio::test]
+    async fn updates_are_deltas_and_cancelled_workers_cannot_change_new_targets() {
+        let path = std::env::temp_dir().join(format!("nw-{}.json", uuid::Uuid::new_v4()));
+        let mut store = Store::open(path.clone()).await.unwrap();
+        store.current.targets = vec![target()];
+        let (alerts, mut inbox) = mpsc::channel(1);
+        let mut engine = Engine {
+            store,
+            statuses: StatusMap::new(),
+            workers: HashMap::new(),
+            permits: Arc::new(Semaphore::new(0)),
+            samples: mpsc::channel(1).0,
+            alerts,
+            updates: broadcast::channel(8).0,
+            dirty: false,
+        };
+        engine.reconcile();
+        let (_, mut updates) = engine.subscribe(None);
+        let worker = engine.workers["test"].id();
+        let result = |success| Sample {
+            id: "test".into(),
+            worker,
+            record: sample(success, 0),
+        };
+        engine.store.current.alert = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "webhooks":[{"name":"local","url":"http://127.0.0.1","enabled":true}]
+        }))
+        .unwrap();
+        for up in [true, false, false, true] {
+            engine.observe(result(up));
+        }
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(engine.statuses["test"].runtime.current_state, Some(true));
+        let delta: serde_json::Value =
+            serde_json::from_str(&updates.try_recv().unwrap().unwrap()).unwrap();
+        assert!(delta.get("records").is_none());
+        assert_eq!(delta["record"]["success"], true);
+        for _ in 0..3 {
+            engine.observe(result(false));
+        }
+        assert!(!inbox.try_recv().unwrap().record.success);
+        engine.store.current.targets[0].name = "New title".into();
+        engine.reconcile();
+        assert_eq!(engine.workers["test"].id(), worker);
+        assert_eq!(engine.statuses["test"].records.len(), 7);
+        engine.store.current.targets[0].port = Some(81);
+        engine.reconcile();
+        engine.observe(result(true));
+        assert!(engine.statuses["test"].records.is_empty());
+        let (_, mut changes) = engine.subscribe(None);
+        engine.store.current.targets.clear();
+        engine.reconcile();
+        assert!(changes.try_recv().unwrap().is_none());
+        assert!(engine.workers.is_empty() && engine.subscribe(None).0.targets.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }
